@@ -78,6 +78,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   History,
+  RotateCcw,
+  CheckCircle,
 } from "lucide-react";
 
 import LiveTradeChart from "./components/LiveTradeChart";
@@ -229,7 +231,7 @@ interface BotLesson {
   suggested_param_key: string;
   suggested_param_value: any;
   win_rate_impact: string;
-  status: "PENDING" | "ACTIVE" | "DISMISSED";
+  status: "PENDING" | "ACTIVE" | "DISMISSED" | "GRADUATED";
   created_at: string;
 }
 
@@ -1031,11 +1033,24 @@ export default function CommandCenterPage() {
     showToast(`Strategy '${stratName}' ${updated.includes(stratName) ? "Enabled" : "Paused"}`);
   };
 
-  const handleLessonAction = async (lessonId: number, status: "ACTIVE" | "DISMISSED") => {
+  const handleLessonAction = async (lessonId: number, status: "ACTIVE" | "DISMISSED" | "GRADUATED") => {
     const { error } = await supabase.from("bot_lessons").update({ status }).eq("id", lessonId);
     if (!error) {
       setLessons((prev) => prev.map((l) => (l.id === lessonId ? { ...l, status } : l)));
       showToast(`Lesson #${lessonId} marked as ${status}`);
+    }
+  };
+
+  const handleGraduateAllLessons = async () => {
+    const { error } = await supabase
+      .from("bot_lessons")
+      .update({ status: "GRADUATED", win_rate_impact: "Manually relaxed to baseline by admin" })
+      .eq("status", "ACTIVE");
+    if (!error) {
+      setLessons((prev) =>
+        prev.map((l) => (l.status === "ACTIVE" ? { ...l, status: "GRADUATED" } : l))
+      );
+      showToast("All active lessons relaxed to GRADUATED (Parameters restored to baseline)");
     }
   };
 
@@ -2078,6 +2093,33 @@ export default function CommandCenterPage() {
                     >
                       Track Trades &rarr;
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Micro-Account Seed Sprint Mode Banner ($10 - $50 Live Balance) */}
+              {Number(latestSnapshot?.equity_usdt ?? 0) >= 10 && Number(latestSnapshot?.equity_usdt ?? 0) < 50 && !config?.sandbox_mode && (
+                <div className="bg-gradient-to-r from-emerald-50 via-teal-50/50 to-blue-50 border border-emerald-200/80 rounded-xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-xs">
+                  <div className="flex items-start sm:items-center space-x-3">
+                    <div className="p-2.5 bg-emerald-600 text-white rounded-lg shrink-0 mt-0.5 sm:mt-0 shadow-xs">
+                      <Target className="w-5 h-5 animate-pulse" />
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full border border-emerald-300">
+                          🌱 Micro-Account Seed Mode Active
+                        </span>
+                        <span className="text-xs font-bold text-slate-800">
+                          Live Capital: ${Number(latestSnapshot?.equity_usdt ?? 0).toFixed(2)} USDT
+                        </span>
+                        <span className="text-xs font-semibold text-emerald-700 bg-emerald-100/70 px-2 py-0.5 rounded-md border border-emerald-200">
+                          Prioritizing Fractional Altcoins (Margin: $0.50–$2.00)
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-700 mt-1 leading-relaxed">
+                        Compounding micro capital! Fractional crypto altcoins (SUI, DOGE, SOL, XRP) are prioritized so margin per position is strictly $0.50–$2.00. <strong>Bybit Forex micro-lots (requiring $36.67 min margin) will automatically unlock once your balance compounds to $50+.</strong>
+                      </p>
+                    </div>
                   </div>
                 </div>
               )}
@@ -3503,9 +3545,20 @@ export default function CommandCenterPage() {
 
               {/* Guardrails Queue */}
               <div>
-                <h4 className="text-xs font-bold uppercase tracking-wider text-textMuted mb-3">
-                  Discovered Guardrail Rules &amp; Weaknesses Queue ({lessons.length})
-                </h4>
+                <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-textMuted">
+                    Discovered Guardrail Rules &amp; Weaknesses Queue ({lessons.length})
+                  </h4>
+                  {lessons.some((l) => l.status === "ACTIVE") && (
+                    <button
+                      onClick={handleGraduateAllLessons}
+                      className="text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2.5 py-1 rounded transition-colors cursor-pointer flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3 h-3 text-blue-600" />
+                      <span>Relax All Active Lessons (Reset Parameters)</span>
+                    </button>
+                  )}
+                </div>
 
                 {lessons.length === 0 ? (
                   <div className="bg-surface border border-border rounded-lg p-12 text-center text-xs text-textMuted">
@@ -3529,6 +3582,8 @@ export default function CommandCenterPage() {
                                   ? "bg-emerald-50 border border-emerald-200 text-emerald-700"
                                   : lesson.status === "PENDING"
                                   ? "bg-amber-50 border border-amber-200 text-amber-700"
+                                  : lesson.status === "GRADUATED"
+                                  ? "bg-blue-50 border border-blue-200 text-blue-700"
                                   : "bg-slate-100 text-slate-600"
                               }`}
                             >
@@ -3554,6 +3609,14 @@ export default function CommandCenterPage() {
                               </span>
                             </div>
                           )}
+                          {lesson.status === "GRADUATED" && (
+                            <div className="flex items-center gap-1.5 p-2 rounded bg-blue-50 border border-blue-200 text-[11px] text-blue-800 font-medium mb-3">
+                              <CheckCircle className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                              <span>
+                                <strong>Graduated &amp; Relaxed:</strong> Parameters have returned to baseline following extended stability or win streak.
+                              </span>
+                            </div>
+                          )}
                         </div>
 
                         {lesson.status === "PENDING" && (
@@ -3569,6 +3632,18 @@ export default function CommandCenterPage() {
                               className="rounded-md border border-border bg-slate-50 py-2 px-3 text-xs font-medium text-textMuted hover:text-textMain transition-colors cursor-pointer"
                             >
                               Dismiss
+                            </button>
+                          </div>
+                        )}
+
+                        {lesson.status === "ACTIVE" && (
+                          <div className="flex items-center justify-end pt-3 border-t border-border">
+                            <button
+                              onClick={() => handleLessonAction(lesson.id, "GRADUATED")}
+                              className="text-[11px] font-semibold text-textMuted hover:text-blue-700 hover:bg-blue-50 border border-border hover:border-blue-200 px-3 py-1.5 rounded transition-all cursor-pointer flex items-center gap-1.5"
+                            >
+                              <RotateCcw className="w-3 h-3 text-slate-400" />
+                              <span>Relax / Graduate Rule</span>
                             </button>
                           </div>
                         )}

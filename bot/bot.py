@@ -1492,6 +1492,69 @@ def check_correlated_exposure(
     return True
 
 
+# --- INSTITUTIONAL SELF-LEARNING & AUTONOMOUS DECAY ENGINE ---
+
+def check_and_decay_bot_lessons(supabase: Client, strategy_name: Optional[str] = None) -> None:
+    """
+    Decays and relaxes historical failure guardrails to prevent permanent curve-fitting:
+    1. Time-Based Decay: Any ACTIVE lesson created > 7 days ago is graduated back to baseline.
+    2. Performance-Based Decay: If strategy_name achieved 5 consecutive winning trades, its active lessons graduate.
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        # 1. Time-Based Decay (> 7 days old)
+        active_res = (
+            supabase.table("bot_lessons")
+            .select("id, strategy_name, weakness_detected, created_at")
+            .eq("status", "ACTIVE")
+            .execute()
+        )
+        for lesson in (active_res.data or []):
+            created_str = lesson.get("created_at")
+            if created_str:
+                try:
+                    c_dt = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
+                    age_days = (now - c_dt).total_seconds() / 86400.0
+                    if age_days >= 7.0:
+                        supabase.table("bot_lessons").update({
+                            "status": "GRADUATED",
+                            "win_rate_impact": f"Auto-graduated after {age_days:.1f} days (parameters relaxed to baseline)"
+                        }).eq("id", lesson["id"]).execute()
+                        print(f"[autopsy] ⏳ Time-Decay: Lesson #{lesson['id']} for {lesson['strategy_name']} graduated after {age_days:.1f} days. Parameters relaxed.")
+                except Exception:
+                    pass
+
+        # 2. Performance-Based Decay (5 consecutive wins for a strategy)
+        if strategy_name and strategy_name != "Unknown":
+            recent_trades = (
+                supabase.table("trade_executions")
+                .select("id, status, pnl_r")
+                .eq("strategy_name", strategy_name)
+                .in_("status", ["CLOSED_TP", "CLOSED_SL", "CLOSED_TIME"])
+                .order("closed_at", ascending=False)
+                .limit(5)
+                .execute()
+            )
+            closed_list = recent_trades.data or []
+            if len(closed_list) >= 5:
+                all_wins = all(float(tr.get("pnl_r") or 0.0) > 0 for tr in closed_list)
+                if all_wins:
+                    decay_res = (
+                        supabase.table("bot_lessons")
+                        .update({
+                            "status": "GRADUATED",
+                            "win_rate_impact": "Auto-graduated: 5 consecutive winning trades achieved!"
+                        })
+                        .eq("strategy_name", strategy_name)
+                        .eq("status", "ACTIVE")
+                        .execute()
+                    )
+                    if decay_res.data:
+                        print(f"[autopsy] 🏆 Performance-Decay: Strategy '{strategy_name}' achieved 5 consecutive winning trades! {len(decay_res.data)} active lesson(s) graduated back to baseline.")
+    except Exception as exc:
+        print(f"[autopsy] Lesson decay check notice: {exc}")
+
+
 # --- INSTITUTIONAL TRADE MANAGEMENT ---
 
 def run_trade_autopsy(supabase: Client, deepseek_client: OpenAI, cfg: Dict[str, Any], trade: Dict[str, Any]) -> None:
@@ -1570,34 +1633,36 @@ def run_trade_autopsy(supabase: Client, deepseek_client: OpenAI, cfg: Dict[str, 
             "recommended_rule_adjustment": autopsy_data.get("recommended_rule_adjustment", "Enforce higher RVOL.")
         }).execute()
 
-        # 2. Cluster Aggregation Check: Count historical autopsies with this failure category for this strategy
+        # 2. Session-Partitioned Cluster Aggregation Check
         strat_name = trade.get("strategy_name", "Unknown")
         fail_cat = autopsy_data.get("failure_category", "premature_entry_before_sweep")
         cluster_count = 1
         try:
+            # Query historical autopsies matching strategy, failure category, and session tag
             cluster_res = (
                 supabase.table("trade_autopsies")
                 .select("id")
                 .eq("strategy_name", strat_name)
                 .eq("failure_category", fail_cat)
+                .ilike("root_cause_analysis", f"[{session_tag}%")
                 .execute()
             )
             cluster_count = len(cluster_res.data or [])
         except Exception as c_err:
             print(f"[autopsy] Cluster query warning: {c_err}")
 
-        # 3. Cluster Promotion: Only inject active/pending guardrail if >= 3 matching failures occur (P14 Cluster Fix)
+        # 3. Cluster Promotion: Only inject active/pending guardrail if >= 3 matching failures occur in this session
         if cluster_count >= 3:
             initial_status = "ACTIVE" if cfg.get("auto_apply_lessons", False) else "PENDING"
             
-            # Check if active/pending lesson already exists for this strategy and failure category
+            # Check if active/pending lesson already exists for this strategy, session, and failure category
             existing_lesson = None
             try:
                 exist_res = (
                     supabase.table("bot_lessons")
                     .select("id")
                     .eq("strategy_name", strat_name)
-                    .ilike("weakness_detected", f"%{fail_cat}%")
+                    .ilike("weakness_detected", f"%{session_tag}%{fail_cat}%")
                     .execute()
                 )
                 if exist_res.data and len(exist_res.data) > 0:
@@ -1616,11 +1681,11 @@ def run_trade_autopsy(supabase: Client, deepseek_client: OpenAI, cfg: Dict[str, 
                     "win_rate_impact": autopsy_data.get("win_rate_impact", "+3-5% expected win rate"),
                     "status": initial_status
                 }).execute()
-                print(f"[autopsy] 🎯 Cluster Verified ({cluster_count}/3)! Injected systemic guardrail & dynamic parameter override for {strat_name}.")
+                print(f"[autopsy] 🎯 Cluster Verified ({cluster_count}/3)! Injected systemic guardrail & dynamic parameter override for {strat_name} ({session_tag}).")
             else:
-                print(f"[autopsy] 🎯 Cluster Active ({cluster_count}x): Systemic guardrail already registered for {strat_name} on {fail_cat}.")
+                print(f"[autopsy] 🎯 Cluster Active ({cluster_count}x): Systemic guardrail already registered for {strat_name} on {fail_cat} ({session_tag}).")
         else:
-            print(f"[autopsy] ℹ️ Isolated failure ({cluster_count}/3) on {strat_name} for '{fail_cat}'. Awaiting 3 matching failure clusters before creating restrictive guardrail.")
+            print(f"[autopsy] ℹ️ Isolated failure ({cluster_count}/3) on {strat_name} in {session_tag} for '{fail_cat}'. Awaiting 3 matching session failure clusters before creating restrictive guardrail.")
 
         # Mark autopsy completed
         supabase.table("trade_executions").update({"autopsy_completed": True}).eq("id", trade["id"]).execute()
@@ -1993,6 +2058,9 @@ def manage_open_positions(
                     run_trade_autopsy(supabase, deepseek_client, cfg, t_closed)
                 else:
                     notify_trade_closed(cfg, t_closed, stats=fresh_stats)
+                    # Check and auto-decay lessons if strategy is on winning streak
+                    if pnl_r > 0:
+                        check_and_decay_bot_lessons(supabase, strategy_name=t.get("strategy_name"))
                 continue
 
             # Regular MFE/MAE update
@@ -2041,6 +2109,9 @@ def run_statistical_optimizer(supabase: Client, cfg: Dict[str, Any]) -> None:
             update_bot_config(supabase, {
                 "active_strategies": active_strats
             })
+
+        # Periodic check for lesson time-decay (> 7 days relaxation)
+        check_and_decay_bot_lessons(supabase)
 
     except Exception as exc:
         if "PGRST205" not in str(exc):
@@ -2179,18 +2250,29 @@ def scan_and_execute_signals(
 
     # 1. Binance Crypto Targets
     if exchange_mode in ("binance", "dual") and binance_client:
-        symbols = cfg.get("symbols") or [
+        symbols = list(cfg.get("symbols") or [
             "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT",
             "DOGE/USDT", "ADA/USDT", "SUI/USDT", "LINK/USDT", "AVAX/USDT"
-        ]
+        ])
+        # In Micro-Account Seed Mode (< $50), prioritize fractional altcoins allowing $0.50-$2.00 margin
+        if nominal_equity < 50.0:
+            seed_alts = ["SUI/USDT", "DOGE/USDT", "ADA/USDT", "XRP/USDT", "SOL/USDT"]
+            reordered = [s for s in seed_alts if s in symbols] + [s for s in symbols if s not in seed_alts]
+            symbols = reordered
+
         for s in symbols:
             scan_targets.append((s, "binance", binance_client))
 
     # 2. Bybit Crypto Targets (when in Bybit-only mode)
     if exchange_mode == "bybit" and bybit_client:
-        bybit_crypto = cfg.get("symbols") or [
+        bybit_crypto = list(cfg.get("symbols") or [
             "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT"
-        ]
+        ])
+        if nominal_equity < 50.0:
+            seed_alts = ["SUI/USDT", "DOGE/USDT", "ADA/USDT", "XRP/USDT", "SOL/USDT"]
+            reordered = [s for s in seed_alts if s in bybit_crypto] + [s for s in bybit_crypto if s not in seed_alts]
+            bybit_crypto = reordered
+
         for s in bybit_crypto:
             scan_targets.append((s, "bybit", bybit_client))
 
@@ -2218,6 +2300,8 @@ def scan_and_execute_signals(
         print(f"[scanner] 🟢 Live Margin Mode Active: Real balance ${equity:.2f} detected on {exchange_mode.upper()}. Orders will execute natively on exchange.")
 
     if _SCAN_HEARTBEAT_COUNT % 8 == 1:
+        if nominal_equity < 50.0:
+            print(f"[scanner] 🌱 Micro-Account Seed Mode Active (${nominal_equity:.2f} < $50.00): Fractional crypto altcoins prioritized ($0.50-$2.00 margin). Bybit Forex ($36.67 min margin) automatically unlocks as balance compounds to $50+.")
         fx_active = (cfg.get("enable_forex_trading", True) or exchange_mode in ("bybit", "dual")) and bybit_client is not None
         fx_count = len(cfg.get("forex_symbols") or ["EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "XAU/USD"]) if fx_active else 0
         crypto_count = len(scan_targets) - fx_count

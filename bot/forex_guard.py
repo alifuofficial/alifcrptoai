@@ -207,10 +207,11 @@ def calculate_forex_position_size(
 
         # 1. Margin Safety Check (Never allow > 75% of equity consumed by initial margin)
         if margin_utilization > 0.75:
+            seed_hint = " Hint: Compound via fractional crypto altcoins (SUI, DOGE, SOL) first until balance reaches $50+." if equity < 50.0 else ""
             print(
                 f"[risk] 🛡️ Micro-Account Lot Guard: Order on {symbol} requires ${required_margin:.2f} margin "
                 f"on ${equity:.2f} equity ({margin_utilization * 100:.1f}% margin utilization at {max_leverage}x leverage). "
-                f"Exceeds 75% safety ceiling. SKIPPING trade to prevent margin call."
+                f"Exceeds 75% safety ceiling.{seed_hint} SKIPPING trade to prevent margin call."
             )
             return 0.0
 
